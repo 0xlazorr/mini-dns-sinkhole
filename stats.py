@@ -4,11 +4,13 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import TracebackType
 
 
 class StatsDB:
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self._lock = threading.Lock()
+        self._closed = False
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         with self._lock:
             self.conn.executescript(
@@ -24,6 +26,24 @@ class StatsDB:
                 CREATE INDEX IF NOT EXISTS idx_queries_client ON queries(client_ip);
                 """
             )
+
+    def __enter__(self) -> "StatsDB":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection idempotently."""
+        with self._lock:
+            if not self._closed:
+                self.conn.close()
+                self._closed = True
 
     def record(self, client_ip: str, domain: str, blocked: bool) -> None:
         with self._lock:

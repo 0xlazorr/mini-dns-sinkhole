@@ -5,6 +5,8 @@ import struct
 
 QTYPE_A = 1
 QTYPE_AAAA = 28
+QTYPE_OPT = 41
+MAX_UDP_PAYLOAD = 512
 
 
 def is_query(packet: bytes) -> bool:
@@ -17,6 +19,9 @@ def is_query(packet: bytes) -> bool:
 
 def decode_name(packet: bytes, offset: int, max_jumps: int = 16) -> tuple[str, int]:
     """Decode a DNS domain name supporting RFC 1035 compression pointers."""
+    if offset < 0 or offset >= len(packet):
+        raise ValueError("DNS name offset out of bounds")
+
     labels: list[str] = []
     idx = offset
     end_offset: int | None = None
@@ -24,7 +29,7 @@ def decode_name(packet: bytes, offset: int, max_jumps: int = 16) -> tuple[str, i
     total_len = 0
 
     while True:
-        if idx >= len(packet):
+        if idx < 0 or idx >= len(packet):
             raise ValueError("Truncated DNS name")
         length = packet[idx]
         if length == 0:
@@ -85,38 +90,133 @@ def parse_question(packet: bytes) -> tuple[int, str, int, int, int]:
     return tx_id, qname, qtype, qclass, idx
 
 
-def extract_min_ttl(packet: bytes, default_ttl: int = 60, max_ttl: int = 3600) -> int:
-    """Extract minimum RR TTL across Answer and Authority sections of a DNS response."""
+def get_edns_udp_size(packet: bytes) -> int | None:
+    """Return EDNS0 requestor UDP payload size if an OPT record is present, else None."""
     if len(packet) < 12:
-        return 0
-    _tx_id, _flags, qdcount, ancount, nscount, _arcount = struct.unpack(">HHHHHH", packet[:12])
+        return None
+    _tx_id, _flags, qdcount, ancount, nscount, arcount = struct.unpack(">HHHHHH", packet[:12])
+    if arcount == 0:
+        return None
+
     idx = 12
     try:
         for _ in range(qdcount):
             _, idx = decode_name(packet, idx)
             if idx + 4 > len(packet):
-                return default_ttl
+                return None
+            idx += 4
+
+        for _ in range(ancount + nscount):
+            _, idx = decode_name(packet, idx)
+            if idx + 10 > len(packet):
+                return None
+            _rtype, _rclass, _ttl, rdlength = struct.unpack(">HHIH", packet[idx : idx + 10])
+            idx += 10
+            if idx + rdlength > len(packet):
+                return None
+            idx += rdlength
+
+        for _ in range(arcount):
+            name, idx = decode_name(packet, idx)
+            if idx + 10 > len(packet):
+                return None
+            rtype, rclass, _ttl, rdlength = struct.unpack(">HHIH", packet[idx : idx + 10])
+            idx += 10
+            if idx + rdlength > len(packet):
+                return None
+            idx += rdlength
+            if rtype == QTYPE_OPT and name == "":
+                return max(MAX_UDP_PAYLOAD, rclass)
+    except (ValueError, struct.error):
+        return None
+    return None
+
+
+def truncate_udp_response(response: bytes, max_size: int = MAX_UDP_PAYLOAD) -> bytes:
+    """Truncate a DNS response exceeding max_size for UDP by setting TC=1 and preserving header+question."""
+    if len(response) < 12:
+        raise ValueError("DNS response shorter than 12 bytes")
+    if len(response) <= max_size:
+        return response
+
+    tx_id, flags, qdcount, _an, _ns, _ar = struct.unpack(">HHHHHH", response[:12])
+    trunc_flags = flags | 0x0200  # Set TC=1
+
+    idx = 12
+    try:
+        for _ in range(qdcount):
+            _, idx = decode_name(response, idx)
+            if idx + 4 > len(response):
+                raise ValueError("Truncated DNS question")
+            idx += 4
+    except (ValueError, struct.error):
+        return struct.pack(">HHHHHH", tx_id, trunc_flags, 0, 0, 0, 0)
+
+    if idx <= max_size:
+        header = struct.pack(">HHHHHH", tx_id, trunc_flags, qdcount, 0, 0, 0)
+        return header + response[12:idx]
+
+    return struct.pack(">HHHHHH", tx_id, trunc_flags, 0, 0, 0, 0)
+
+
+def extract_min_ttl(packet: bytes, default_ttl: int = 60, max_ttl: int = 3600) -> int:
+    """Extract minimum RR TTL across Answer and Authority sections of a cacheable DNS response.
+
+    Returns 0 for non-response packets, non-zero RCODE, truncated (TC=1), or unparseable packets.
+    """
+    if len(packet) < 12:
+        return 0
+
+    _tx_id, flags, qdcount, ancount, nscount, arcount = struct.unpack(">HHHHHH", packet[:12])
+    is_response = (flags & 0x8000) != 0
+    is_truncated = (flags & 0x0200) != 0
+    rcode = flags & 0x000F
+    if not is_response or is_truncated or rcode != 0:
+        return 0
+
+    idx = 12
+    try:
+        for _ in range(qdcount):
+            _, idx = decode_name(packet, idx)
+            if idx + 4 > len(packet):
+                return 0
             idx += 4
 
         ttls: list[int] = []
         for _ in range(ancount + nscount):
             _, idx = decode_name(packet, idx)
             if idx + 10 > len(packet):
-                break
+                return 0
             _rtype, _rclass, ttl, rdlength = struct.unpack(">HHIH", packet[idx : idx + 10])
             idx += 10
             if idx + rdlength > len(packet):
-                break
+                return 0
             idx += rdlength
             ttls.append(max(0, min(ttl, max_ttl)))
-        return min(ttls) if ttls else default_ttl
-    except ValueError:
-        return default_ttl
+
+        for _ in range(arcount):
+            _, idx = decode_name(packet, idx)
+            if idx + 10 > len(packet):
+                return 0
+            rtype, _rclass, ttl, rdlength = struct.unpack(">HHIH", packet[idx : idx + 10])
+            idx += 10
+            if idx + rdlength > len(packet):
+                return 0
+            idx += rdlength
+            # Check EDNS0 extended RCODE upper 8 bits in OPT TTL field
+            if rtype == QTYPE_OPT and (ttl >> 24) != 0:
+                return 0
+
+        if ttls:
+            return min(ttls)
+        return max(0, min(default_ttl, max_ttl))
+    except (ValueError, struct.error):
+        return 0
 
 
 def build_blocked_response(query_packet: bytes) -> bytes:
     """Build a DNS response returning 0.0.0.0 (for A) or empty NOERROR (for AAAA/other)."""
-    tx_id, _qname, qtype, _qclass, q_end = parse_question(query_packet)
+    tx_id, _qname, qtype, qclass, q_end = parse_question(query_packet)
     req_flags = struct.unpack(">H", query_packet[2:4])[0]
     rd = req_flags & 0x0100
     resp_flags = 0x8080 | rd
@@ -124,7 +224,7 @@ def build_blocked_response(query_packet: bytes) -> bytes:
 
     if qtype == QTYPE_A:
         header = struct.pack(">HHHHHH", tx_id, resp_flags, 1, 1, 0, 0)
-        answer = struct.pack(">HHHIH", 0xC00C, QTYPE_A, 1, 60, 4) + socket.inet_aton("0.0.0.0")
+        answer = struct.pack(">HHHIH", 0xC00C, QTYPE_A, qclass, 60, 4) + socket.inet_aton("0.0.0.0")
         return header + question_section + answer
 
     header = struct.pack(">HHHHHH", tx_id, resp_flags, 1, 0, 0, 0)

@@ -26,14 +26,22 @@ def _is_ip(token: str) -> bool:
         return False
 
 
+def _normalize_domain(domain: str) -> str:
+    return domain.lower().strip().strip(".")
+
+
 class Blocklist:
     def __init__(
         self,
         domains: set[str] | None = None,
         allowlist: set[str] | None = None,
     ) -> None:
-        self.domains: set[str] = {d.lower().strip(".") for d in (domains or set()) if d.strip(".")}
-        self.allowlist: set[str] = {d.lower().strip(".") for d in (allowlist or set()) if d.strip(".")}
+        self.domains: set[str] = {
+            norm for d in (domains or set()) if (norm := _normalize_domain(d))
+        }
+        self.allowlist: set[str] = {
+            norm for d in (allowlist or set()) if (norm := _normalize_domain(d))
+        }
 
     @classmethod
     def from_hosts_file(cls, path: str | Path, allowlist: set[str] | None = None) -> "Blocklist":
@@ -45,19 +53,23 @@ class Blocklist:
             parts = line.split()
             candidates = parts[1:] if _is_ip(parts[0]) else parts[:1]
             for token in candidates:
-                domain = token.lower().strip(".")
+                domain = _normalize_domain(token)
                 if domain and domain not in IGNORED_HOSTS and not _is_ip(domain):
                     domains.add(domain)
         return cls(domains, allowlist=allowlist)
 
     def allow(self, domain: str) -> None:
-        self.allowlist.add(domain.lower().strip("."))
+        normalized = _normalize_domain(domain)
+        if normalized:
+            self.allowlist.add(normalized)
 
     def block(self, domain: str) -> None:
-        self.domains.add(domain.lower().strip("."))
+        normalized = _normalize_domain(domain)
+        if normalized:
+            self.domains.add(normalized)
 
     def is_blocked(self, qname: str) -> bool:
-        name = qname.lower().strip(".")
+        name = _normalize_domain(qname)
         if not name:
             return False
         parts = name.split(".")
